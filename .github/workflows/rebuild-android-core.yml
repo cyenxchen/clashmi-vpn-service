@@ -95,6 +95,7 @@ jobs:
             -target=android/arm64 \
             -androidapi 26 \
             -tags with_gvisor,cmfa \
+            -ldflags="-s -w" \
             -javapkg=com.cyenx.clashmi.core \
             -o ../../android/src/main/libs/clashmicore.aar \
             .
