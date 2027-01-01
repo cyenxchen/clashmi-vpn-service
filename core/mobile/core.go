@@ -24,7 +24,9 @@ import (
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/listener"
+	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 	"gopkg.in/yaml.v3"
 )
@@ -163,19 +165,26 @@ func Start(configFile string, patchFile string, finalPatchFile string, homeDir s
 	if secret != "" {
 		options = append(options, hub.WithSecret(secret))
 	}
-	ownsTunFd = false
 	cfg, err := executor.ParseWithBytes(runtimeConfig.data)
 	if err != nil {
-		executor.Shutdown()
+		closeOwnedTunFd("parse config failed")
+		shutdownLocked()
 		return fmt.Errorf("parse/apply mihomo config: %w", err)
 	}
 	for _, option := range options {
 		option(cfg)
 	}
+	var device syscall.Stat_t
+	if err := syscall.Fstat(tunFd, &device); err != nil {
+		closeOwnedTunFd("invalid TUN descriptor")
+		return err
+	}
+	ownsTunFd = false
 	hub.ApplyConfig(cfg)
 	tunConf := listener.GetTunConf()
 	if !tunConf.Enable {
-		executor.Shutdown()
+		shutdownLocked()
+		closeUnclaimedTun(tunFd, device)
 		return fmt.Errorf("mihomo TUN listener did not start (stack=%s fd=%d); make sure the Android core supports the requested stack", tunConf.Stack.String(), tunFd)
 	}
 
@@ -242,8 +251,21 @@ func HomeDir() string {
 	return lastHome
 }
 
+// Listener setup can fail either before or after sing-tun takes ownership.
+func closeUnclaimedTun(fd int, before syscall.Stat_t) {
+	var after syscall.Stat_t
+	if before.Mode&syscall.S_IFMT == syscall.S_IFCHR && syscall.Fstat(fd, &after) == nil &&
+		before.Dev == after.Dev && before.Ino == after.Ino && before.Rdev == after.Rdev {
+		if err := syscall.Close(fd); err != nil {
+			log.Warnln("[ClashMiCore] close unclaimed TUN: %v", err)
+		}
+	}
+}
+
 func shutdownLocked() {
 	androidNetworkHealth.stop()
+	// Cleanup alone leaves LastTunConf enabled and skips recreation if Android reuses the fd.
+	listener.ReCreateTun(LC.Tun{}, tunnel.Tunnel)
 	if !running {
 		return
 	}

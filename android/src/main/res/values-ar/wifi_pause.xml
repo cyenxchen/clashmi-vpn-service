@@ -1,0 +1,4 @@
+<resources>
+    <string name="vpn_running">شبكة VPN قيد التشغيل</string>
+    <string name="wifi_paused">إيقاف مؤقت عبر Wi-Fi · استئناف تلقائي</string>
+</resources>

@@ -64,6 +64,31 @@ class ClashmiVpnServicePlugin :
             "getABIs" -> result.success(Build.SUPPORTED_ABIS.joinToString(prefix = "[", postfix = "]"))
             "getSystemVersion" -> result.success(Build.VERSION.SDK_INT.toString())
             "getAppGroupDirectory" -> result.success(context.filesDir.absolutePath)
+            "wifiPauseSettings" -> result.success(WifiPauseStore(context).status())
+            "saveWifiPause" -> {
+                try {
+                    val store = WifiPauseStore(context)
+                    store.save(call.arguments as Map<*, *>)
+                    ClashmiVpnRuntime.onWifiChange?.invoke(null)
+                    result.success(store.status())
+                } catch (error: Exception) {
+                    result.error("wifi_pause", error.message, null)
+                }
+            }
+            "resumeWifiPause" -> {
+                val ssid = call.arguments as? String
+                val change = ClashmiVpnRuntime.onWifiChange
+                if (ssid != null && ssid == ClashmiVpnRuntime.pausedWifi && change != null) {
+                    change(ssid)
+                    result.success(true)
+                } else result.success(false)
+            }
+            "wifiPauseStatus" -> result.success(mapOf(
+                "state" to ClashmiVpnRuntime.currentState,
+                "ssid" to ClashmiVpnRuntime.pausedWifi.orEmpty(),
+                "blocked" to ClashmiVpnRuntime.pauseBlocked.toString(),
+                "failed" to ClashmiVpnRuntime.resumeFailed.toString(),
+            ))
             "currentState" -> result.success(ClashmiVpnRuntime.currentState)
             "prepareConfig" -> {
                 try {
@@ -139,6 +164,7 @@ class ClashmiVpnServicePlugin :
         locationPermissions.onResult(requestCode)
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        if (locationPermissions.onSettingsResult(requestCode)) return true
         if (requestCode != REQUEST_VPN_PERMISSION) {
             return false
         }
@@ -157,6 +183,10 @@ class ClashmiVpnServicePlugin :
     }
 
     private fun start(result: Result, timeoutMillis: Long) {
+        if (ClashmiVpnRuntime.currentState == "paused") {
+            result.success(ClashmiVpnRuntime.doneResult())
+            return
+        }
         if (ClashmiVpnRuntime.preparedConfig == null) {
             result.success(ClashmiVpnRuntime.errorResult("prepareConfig must be called before start"))
             return

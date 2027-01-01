@@ -1,6 +1,11 @@
 package com.cyenx.clashmi.clashmi_vpn_service
 
 internal object ClashmiVpnRuntime {
+    @Volatile var pauseBlocked = false
+    @Volatile var resumeFailed = false
+    @Volatile var pausedWifi: String? = null
+    @Volatile var onWifiChange: ((String?) -> Unit)? = null
+
     private var stateEmitter: ((String, Map<String, String>) -> Unit)? = null
     private var pendingStart: ((Map<String, Any>) -> Unit)? = null
     private var pendingStop: ((Map<String, Any>) -> Unit)? = null

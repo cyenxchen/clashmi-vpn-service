@@ -24,6 +24,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import com.cyenx.clashmi.core.clashmicore.Clashmicore
 import com.cyenx.clashmi.core.clashmicore.PersistentLogWriter
@@ -39,19 +42,23 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
 import org.json.JSONObject
 
 internal class ClashMiVpnService : VpnService() {
-    private val desiredRunning = AtomicBoolean(false)
+    private val wifiStore by lazy { WifiPauseStore(this) }
+    private val wifiPolicy = WifiPausePolicy()
+    private val session = VpnSession()
+    private val main = Handler(Looper.getMainLooper())
+    private var delayedPause: Runnable? = null
+    @Volatile private var lastStartId = 0
+    private val wifiChange: (String?) -> Unit = { resume -> queueWifiCheck(resume) }
     private val lifecycleExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "ClashMiVpnLifecycle")
     }
     @Volatile
     private var coreRunning = false
     private var tunFd: Int = -1
-    private var tunPfd: ParcelFileDescriptor? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val underlyingNetwork = ForkUnderlyingNetwork<Network>(
         schedule = { delay, action ->
@@ -75,9 +82,11 @@ internal class ClashMiVpnService : VpnService() {
     private val networkSnapshotLogTracker = NetworkSnapshotLogTracker()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             ACTION_START -> {
-                desiredRunning.set(true)
+                val token = session.start()
+                ClashmiVpnRuntime.onWifiChange = wifiChange
                 lifecycleLog("I", "start requested startId=$startId state=${ClashmiVpnRuntime.currentState}")
                 try {
                     // Every startForegroundService request must be promoted before
@@ -85,14 +94,14 @@ internal class ClashMiVpnService : VpnService() {
                     promoteToForeground()
                 } catch (error: Throwable) {
                     val message = "foreground promotion failed: ${error.message ?: error}"
-                    desiredRunning.set(false)
+                    session.stop()
                     lifecycleLog("E", message, error)
                     updateState("disconnected")
                     ClashmiVpnRuntime.completeStart(ClashmiVpnRuntime.errorResult(message))
                     stopSelfResult(startId)
                     return Service.START_NOT_STICKY
                 }
-                if (!enqueueLifecycle("start") { startCore(startId) }) {
+                if (!enqueueLifecycle("start") { if (session.isCurrent(token)) startCore(startId, token) }) {
                     failStart("lifecycle executor rejected start", startId)
                 }
             }
@@ -105,14 +114,16 @@ internal class ClashMiVpnService : VpnService() {
             }
             else -> {
                 lifecycleLog("W", "unknown action=${intent.action} startId=$startId")
-                stopSelfResult(startId)
+                if (session.current == null) stopSelfResult(startId)
+                else if (intent.action == SERVICE_INTERFACE) queueWifiCheck(forceRun = true)
             }
         }
         return Service.START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        desiredRunning.set(false)
+        if (ClashmiVpnRuntime.onWifiChange === wifiChange) ClashmiVpnRuntime.onWifiChange = null
+        session.stop()
         ClashmiVpnRuntime.clearPendingStart()
         if (coreRunning || ClashmiVpnRuntime.currentState != "disconnected") {
             updateState("disconnecting")
@@ -130,14 +141,9 @@ internal class ClashMiVpnService : VpnService() {
         super.onRevoke()
     }
 
-    private fun startCore(startId: Int) {
-        if (!desiredRunning.get()) {
-            lifecycleLog("I", "start cancelled before native work startId=$startId")
-            finishCancelledStart(startId)
-            return
-        }
-        if (coreRunning) {
-            lifecycleLog("I", "core start ignored: already connected startId=$startId")
+    private fun startCore(startId: Int, token: Any) {
+        if (coreRunning || ClashmiVpnRuntime.pausedWifi != null) {
+            lifecycleLog("I", "start ignored: session already active")
             ClashmiVpnRuntime.completeStart(ClashmiVpnRuntime.doneResult())
             return
         }
@@ -151,48 +157,22 @@ internal class ClashMiVpnService : VpnService() {
                 "I",
                 "core starting startId=$startId config=${config.corePath} patch=${config.corePathPatch} finalPatch=${config.corePathPatchFinal}",
             )
+            ClashmiVpnRuntime.resumeFailed = false
+            ClashmiVpnRuntime.pauseBlocked = false
             updateState("connecting")
             clearErrorFile(config)
             installPersistentCoreLogWriter()
             installSocketProtector()
             registerNetworkCallback()
             initialNetwork.await(2, TimeUnit.SECONDS)
-            forkReportBeforeStart({ updateAndroidNetworkInfo("core start") }) {
-                val fd = openTun(config)
-                tunFd = fd
-                if (!desiredRunning.get()) {
-                    lifecycleLog("I", "start cancelled before TUN handoff startId=$startId fd=$fd")
-                    closeTunFd()
-                    finishCancelledStart(startId)
-                    return
-                }
-                lifecycleLog("I", "handing TUN fd to core startId=$startId fd=$fd")
-                // The Go core owns and closes the descriptor after this handoff.
-                tunFd = -1
-                Clashmicore.start(
-                    config.corePath,
-                    config.corePathPatch,
-                    config.corePathPatchFinal,
-                    config.baseDir,
-                    fd.toLong(),
-                    config.externalController,
-                    config.secret,
-                )
-            }
-            coreRunning = true
-            if (!desiredRunning.get()) {
-                lifecycleLog("I", "start completed after stop request; queued stop will clean up startId=$startId")
-                return
-            }
-            lifecycleLog(
-                "I",
-                "core started startId=$startId controller=${config.externalController} tun=${Clashmicore.tunInfo()}",
-            )
-            updateState("connected")
+            val action = decideWifi(starting = true)
+            if (!openCore(config, token, action == WifiAction.Pause)) return
+            if (!session.isCurrent(token)) return
+            if (coreRunning) updateState("connected")
             ClashmiVpnRuntime.completeStart(ClashmiVpnRuntime.doneResult())
         } catch (error: Throwable) {
             val message = error.message ?: error.toString()
-            desiredRunning.set(false)
+            if (!session.stop(token)) return
             coreRunning = false
             lifecycleLog("E", "core start failed startId=$startId: $message", error)
             writeErrorFile(config, message)
@@ -209,8 +189,130 @@ internal class ClashMiVpnService : VpnService() {
         }
     }
 
+    private fun wifiNetwork(): WifiNetwork? {
+        val network = underlyingNetwork.current() ?: return null
+        val caps = networkCapabilities[network] ?: return null
+        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return null
+        val name = runCatching {
+            @Suppress("DEPRECATION")
+            val info = if (Build.VERSION.SDK_INT >= 31) caps.transportInfo as? WifiInfo
+                else applicationContext.getSystemService(WifiManager::class.java).connectionInfo
+            wifiName(info?.ssid)
+        }.getOrNull()
+        return WifiNetwork(network.networkHandle, name)
+    }
+
+    private fun pauseAllowed(): Boolean {
+        val blocked = runCatching {
+            if (Build.VERSION.SDK_INT >= 29) isAlwaysOn || isLockdownEnabled
+            else Settings.Secure.getString(contentResolver, "always_on_vpn_app") == packageName
+        }.getOrDefault(true)
+        ClashmiVpnRuntime.pauseBlocked = blocked
+        return !blocked
+    }
+
+    private fun decideWifi(starting: Boolean = false): WifiAction {
+        val settings = wifiStore.read()
+        val action = wifiPolicy.decide(
+            settings, if (settings.enabled && networkLocationAccess().canPause) wifiNetwork() else null,
+            SystemClock.elapsedRealtime(), starting, ClashmiVpnRuntime.pausedWifi != null,
+        )
+        if (action == WifiAction.Run) ClashmiVpnRuntime.pauseBlocked = false
+        return action
+    }
+
+    private fun cancelWifiTimer() {
+        delayedPause?.let { main.removeCallbacks(it) }
+        delayedPause = null
+    }
+
+    private fun queueWifiCheck(resume: String? = null, forceRun: Boolean = false) {
+        val token = session.current ?: return
+        enqueueLifecycle("wifi policy") {
+            if (!session.isCurrent(token) || (!coreRunning && ClashmiVpnRuntime.pausedWifi == null)) return@enqueueLifecycle
+            cancelWifiTimer()
+            if (resume != null && resume == ClashmiVpnRuntime.pausedWifi) wifiPolicy.resume(resume)
+            val action = decideWifi()
+            try {
+                when {
+                    forceRun || action == WifiAction.Run -> {
+                        if (!coreRunning) resumeCore(token)
+                    }
+                    action is WifiAction.Wait -> {
+                        val task = Runnable { if (session.isCurrent(token)) queueWifiCheck() }
+                        delayedPause = task
+                        main.postDelayed(task, action.millis)
+                    }
+                    coreRunning && pauseAllowed() && session.isCurrent(token) -> {
+                        Clashmicore.stop()
+                        coreRunning = false
+                        if (session.isCurrent(token)) markPaused()
+                    }
+                    !coreRunning && wifiPolicy.ssid != ClashmiVpnRuntime.pausedWifi -> markPaused()
+                }
+            } catch (error: Throwable) {
+                if (session.stop(token)) {
+                    lifecycleLog("E", "Wi-Fi transition failed", error)
+                    ClashmiVpnRuntime.resumeFailed = true
+                    stopCore("Wi-Fi transition failed", lastStartId, stopService = true)
+                }
+            }
+        }
+    }
+
+    private fun markPaused() {
+        ClashmiVpnRuntime.pausedWifi = requireNotNull(wifiPolicy.ssid)
+        updateState("paused", mapOf("ssid" to requireNotNull(wifiPolicy.ssid)))
+        promoteToForeground()
+    }
+
+    private fun resumeCore(token: Any) {
+        if (!session.isCurrent(token)) return
+        val config = ClashmiVpnRuntime.preparedConfig ?: restorePreparedConfig() ?: error("Missing VPN configuration")
+        updateState("connecting")
+        if (openCore(config, token, false) && session.isCurrent(token)) {
+            updateState("connected")
+            promoteToForeground()
+        }
+    }
+
+    private fun openCore(config: PreparedVpnConfig, token: Any, checkPause: Boolean): Boolean {
+        if (!session.isCurrent(token)) return false
+        // Android can only identify the always-on owner after establish().
+        val pause = openTun(config).use { pfd ->
+            if (!session.isCurrent(token)) return false
+            val shouldPause = checkPause && decideWifi(starting = true) == WifiAction.Pause && pauseAllowed()
+            if (!shouldPause) tunFd = pfd.detachFd()
+            shouldPause
+        }
+        if (pause) {
+            if (!session.isCurrent(token)) return false
+            markPaused()
+            return true
+        }
+        forkReportBeforeStart({ updateAndroidNetworkInfo("core start") }) {
+            if (!session.isCurrent(token)) {
+                closeTunFd()
+                return false
+            }
+            val fd = tunFd
+            tunFd = -1
+            Clashmicore.start(
+                config.corePath, config.corePathPatch, config.corePathPatchFinal,
+                config.baseDir, fd.toLong(), config.externalController, config.secret,
+            )
+        }
+        coreRunning = true
+        return true
+    }
+
+    private fun notificationText(): String {
+        val paused = ClashmiVpnRuntime.pausedWifi != null
+        return getString(if (paused) R.string.wifi_paused else R.string.vpn_running)
+    }
+
     private fun requestStop(reason: String, startId: Int?) {
-        desiredRunning.set(false)
+        session.stop()
         ClashmiVpnRuntime.clearPendingStart()
         if (ClashmiVpnRuntime.currentState != "disconnected") {
             updateState("disconnecting")
@@ -227,10 +329,13 @@ internal class ClashMiVpnService : VpnService() {
     }
 
     private fun stopCore(reason: String, startId: Int?, stopService: Boolean) {
+        cancelWifiTimer()
+        wifiPolicy.reset()
+        ClashmiVpnRuntime.pausedWifi = null
+        ClashmiVpnRuntime.pauseBlocked = false
         val startedAt = System.currentTimeMillis()
         val needsNativeStop = coreRunning ||
             tunFd >= 0 ||
-            tunPfd != null ||
             ClashmiVpnRuntime.currentState != "disconnected"
         lifecycleLog("I", "core stopping reason=$reason nativeCleanup=$needsNativeStop")
         unregisterNetworkCallback()
@@ -261,7 +366,7 @@ internal class ClashMiVpnService : VpnService() {
                 ),
             )
         }
-        if (!desiredRunning.get()) {
+        if (session.current == null) {
             stopForegroundCompat()
             if (stopService) {
                 if (startId == null) {
@@ -270,16 +375,6 @@ internal class ClashMiVpnService : VpnService() {
                     stopSelfResult(startId)
                 }
             }
-        }
-    }
-
-    private fun finishCancelledStart(startId: Int) {
-        unregisterNetworkCallback()
-        closeTunFd()
-        updateState("disconnected")
-        if (!desiredRunning.get()) {
-            stopForegroundCompat()
-            stopSelfResult(startId)
         }
     }
 
@@ -293,7 +388,7 @@ internal class ClashMiVpnService : VpnService() {
         }
     }
 
-    private fun openTun(config: PreparedVpnConfig): Int {
+    private fun openTun(config: PreparedVpnConfig): ParcelFileDescriptor {
         val builder = Builder()
             .setSession(config.name)
             .setMtu(DEFAULT_MTU)
@@ -319,11 +414,7 @@ internal class ClashMiVpnService : VpnService() {
             "own package remains inside vpn route; core outbound sockets are protected individually",
         )
 
-        tunPfd = builder.establish() ?: error("VpnService.Builder.establish returned null")
-        val fd = tunPfd!!.detachFd()
-        tunPfd = null
-        Log.i(TAG, "tun established fd=$fd")
-        return fd
+        return builder.establish() ?: error("VPN permission revoked or another VPN is active")
     }
 
     private fun resolveEffectiveIPv6(config: PreparedVpnConfig): Boolean {
@@ -449,7 +540,6 @@ internal class ClashMiVpnService : VpnService() {
         underlyingNetwork.lost(network)
         networkCapabilities.remove(network)
         networkLinks.remove(network)
-
     }
 
     private fun onUnderlyingLinks(network: Network, properties: LinkProperties) {
@@ -465,8 +555,13 @@ internal class ClashMiVpnService : VpnService() {
     }
 
     private fun refreshNetworkPermission() {
+        if (ClashmiVpnRuntime.pausedWifi != null && !networkLocationAccess().canPause) queueWifiCheck()
         enqueueLifecycle("location permission changed") {
-            forkRefreshRegistration(desiredRunning.get(), ::unregisterNetworkCallback, ::registerNetworkCallback)
+            forkRefreshRegistration(session.current != null, ::unregisterNetworkCallback, ::registerNetworkCallback)
+            if (session.current != null && wifiStore.read().enabled) {
+                initialNetwork.await(2, TimeUnit.SECONDS)
+                queueWifiCheck()
+            }
         }
     }
 
@@ -498,6 +593,7 @@ internal class ClashMiVpnService : VpnService() {
                 override fun onReceive(context: Context, intent: Intent) = refreshNetworkPermission()
             }.also {
                 val filter = IntentFilter("${packageName}.NETWORK_LOCATION_CHANGED")
+                filter.addAction(LocationManager.MODE_CHANGED_ACTION)
                 ContextCompat.registerReceiver(this, it, filter, forkLocationReceiverFlags(Build.VERSION.SDK_INT))
             }
         }
@@ -524,6 +620,7 @@ internal class ClashMiVpnService : VpnService() {
         try {
             val snapshot = buildAndroidNetworkSnapshot(reason) ?: return
             initialNetwork.countDown()
+            if (reason != "core start" && wifiStore.read().enabled) queueWifiCheck()
             val raw = snapshot.json.toString()
             val changed = networkSnapshotLogTracker.changed(raw)
             Clashmicore.setAndroidNetworkInfo(raw)
@@ -642,17 +739,10 @@ internal class ClashMiVpnService : VpnService() {
                 Log.w(TAG, "close tun fd ignored: ${error.message}")
             }
         }
-        try {
-            tunPfd?.close()
-        } catch (error: Throwable) {
-            Log.w(TAG, "close tun pfd ignored: ${error.message}")
-        } finally {
-            tunPfd = null
-        }
     }
 
     private fun failStart(message: String, startId: Int) {
-        desiredRunning.set(false)
+        session.stop()
         lifecycleLog("E", "$message startId=$startId")
         updateState("disconnected")
         ClashmiVpnRuntime.completeStart(ClashmiVpnRuntime.errorResult(message))
@@ -661,6 +751,7 @@ internal class ClashMiVpnService : VpnService() {
     }
 
     private fun updateState(state: String, params: Map<String, String> = emptyMap()) {
+        if (state != "paused") ClashmiVpnRuntime.pausedWifi = null
         ClashmiVpnRuntime.updateState(state, params)
         val intent = Intent(ACTION_STATE_CHANGED)
             .setPackage(packageName)
@@ -733,7 +824,8 @@ internal class ClashMiVpnService : VpnService() {
         return builder
             .setSmallIcon(icon)
             .setContentTitle("Clash Mi")
-            .setContentText("VPN is running")
+            .setContentText(notificationText())
+            .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setContentIntent(pendingIntent)
             .build()

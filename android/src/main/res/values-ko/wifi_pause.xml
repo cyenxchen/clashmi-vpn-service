@@ -1,0 +1,4 @@
+<resources>
+    <string name="vpn_running">VPN 실행 중</string>
+    <string name="wifi_paused">지정 Wi-Fi에서 일시 중지됨 · 자동 재개</string>
+</resources>

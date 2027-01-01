@@ -3,6 +3,7 @@ enum FlutterVpnServiceState {
   disconnected,
   connecting,
   connected,
+  paused,
   reasserting,
   disconnecting;
 

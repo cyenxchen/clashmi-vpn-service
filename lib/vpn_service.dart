@@ -196,6 +196,14 @@ class FlutterVpnService {
     return FlutterVpnServiceState.fromName(state ?? 'disconnected');
   }
 
+  static Future<Map<String, String>> wifiPauseStatus() async {
+    final result = await _invoke<Map<dynamic, dynamic>>('wifiPauseStatus');
+    return result == null ? {} : result.cast<String, String>();
+  }
+
+  static Future<bool> resumeWifiPause(String ssid) async =>
+      await _invoke<bool>('resumeWifiPause', ssid) ?? false;
+
   static Future<void> prepareConfig({
     required VpnServiceConfig config,
     required String tunnelServicePath,

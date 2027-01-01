@@ -1,0 +1,4 @@
+<resources>
+    <string name="vpn_running">VPN is running</string>
+    <string name="wifi_paused">Paused on Wi-Fi · Automatic resume</string>
+</resources>

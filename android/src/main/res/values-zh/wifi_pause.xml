@@ -1,0 +1,4 @@
+<resources>
+    <string name="vpn_running">VPN 运行中</string>
+    <string name="wifi_paused">已在指定 Wi-Fi 暂停，离开后自动恢复</string>
+</resources>

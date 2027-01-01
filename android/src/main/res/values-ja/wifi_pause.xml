@@ -1,0 +1,4 @@
+<resources>
+    <string name="vpn_running">VPN 接続中</string>
+    <string name="wifi_paused">指定した Wi-Fi で一時停止中。離れると自動再開します</string>
+</resources>

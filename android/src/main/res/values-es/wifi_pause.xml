@@ -1,0 +1,4 @@
+<resources>
+    <string name="vpn_running">VPN activa</string>
+    <string name="wifi_paused">En pausa por Wi-Fi · Reanudación automática</string>
+</resources>

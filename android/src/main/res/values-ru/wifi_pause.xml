@@ -1,0 +1,4 @@
+<resources>
+    <string name="vpn_running">VPN работает</string>
+    <string name="wifi_paused">Пауза в сети Wi-Fi · Автовозобновление</string>
+</resources>

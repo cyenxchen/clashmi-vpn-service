@@ -1,0 +1,4 @@
+<resources>
+    <string name="vpn_running">VPN فعال است</string>
+    <string name="wifi_paused">توقف موقت در Wi-Fi · ادامهٔ خودکار</string>
+</resources>
